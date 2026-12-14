@@ -1,0 +1,557 @@
+# Build an iOS app on macOS and upload to TestFlight via native xcodebuild + xcrun altool.
+# Requires GitHub secrets documented in README.md.
+# Never commit .p8 / .p12 / .mobileprovision files.
+
+name: TestFlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      changelog:
+        description: "TestFlight what-to-test notes"
+        required: false
+        default: "CI build"
+        type: string
+      marketing_version:
+        description: "Optional version override (CFBundleShortVersionString, e.g. 1.0 or 1.2.3). Leave blank to use the Xcode project version."
+        required: false
+        default: ""
+        type: string
+      build_number:
+        description: "Optional integer build number override (CFBundleVersion). Leave blank to auto-increment from GitHub run number (+ BUILD_NUMBER_OFFSET)."
+        required: false
+        default: ""
+        type: string
+      run_tests:
+        description: "Run unit tests on iOS Simulator before archiving"
+        required: false
+        default: true
+        type: boolean
+      skip_upload:
+        description: "Dry run: build, sign, export, and verify the IPA without uploading to TestFlight"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "ios-v*"
+      - "v*"
+  # Optional: uncomment below to deploy automatically on every iOS change merged to main.
+  # push:
+  #   branches: [main]
+  #   paths:
+  #     - "ios/**"
+  #     - ".github/workflows/testflight.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # --- Customize these placeholders for your iOS project ---
+  APP_NAME: "MyApp"
+  XCODEPROJ_PATH: "ios/MyApp.xcodeproj"
+  SCHEME: "MyApp"
+  APP_INFO_PLIST: "ios/MyApp/Info.plist"
+  CONFIG_XCCONFIG_PATH: "ios/Shared/Config/Config.xcconfig"
+  CI_XCCONFIG_PATH: "ios/Shared/Config/CIBuild.xcconfig"
+  APP_BUNDLE_ID: "com.example.myapp"
+  # Optional Share/App Extension settings (leave EXT_BUNDLE_ID / EXT_TARGET_NAME as-is or blank if single-target)
+  EXT_BUNDLE_ID: "com.example.myapp.ShareExtension"
+  EXT_TARGET_NAME: "MyAppShareExtension"
+  # Optional App Group entitlement to verify (e.g. "group.com.example.myapp"; leave empty if not using App Groups)
+  REQUIRED_APP_GROUP: ""
+  DEFAULT_TEAM_ID: "YOUR_TEAM_ID"
+  API_BASE_URL_KEY: "APP_API_BASE_URL"
+  DEV_BOOTSTRAP_TOKEN_KEY: "APP_DEV_BOOTSTRAP_TOKEN"
+
+jobs:
+  testflight:
+    name: Build & upload to TestFlight
+    runs-on: xcode-27
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate required secrets
+        env:
+          SKIP_UPLOAD: ${{ inputs.skip_upload == true }}
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 || secrets.APPLE_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD || secrets.APPLE_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          BUILD_PROVISION_PROFILE_BASE64: ${{ secrets.BUILD_PROVISION_PROFILE_BASE64 || secrets.APPLE_PROVISIONING_PROFILE_APP_BASE64 }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID || secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_CONTENT: ${{ secrets.APP_STORE_CONNECT_API_KEY_CONTENT || secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+          GID_CLIENT_ID: ${{ secrets.GID_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in \
+            BUILD_CERTIFICATE_BASE64 \
+            P12_PASSWORD \
+            BUILD_PROVISION_PROFILE_BASE64; do
+            if [ -z "${!var:-}" ]; then
+              missing+=("$var")
+            fi
+          done
+
+          if [ "$SKIP_UPLOAD" != "true" ]; then
+            for var in \
+              APP_STORE_CONNECT_API_KEY_ID \
+              APP_STORE_CONNECT_ISSUER_ID \
+              APP_STORE_CONNECT_API_KEY_CONTENT; do
+              if [ -z "${!var:-}" ]; then
+                missing+=("$var")
+              fi
+            done
+          fi
+
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Missing required GitHub Actions secrets: ${missing[*]}"
+            echo "See README.md for setup instructions."
+            exit 1
+          fi
+
+          if [ -f "$CONFIG_XCCONFIG_PATH" ] && [ -z "${GID_CLIENT_ID:-}" ] && grep -Eq '^[[:space:]]*GID_CLIENT_ID[[:space:]]*=' "$CONFIG_XCCONFIG_PATH" && ! grep -Eq '^[[:space:]]*GID_CLIENT_ID[[:space:]]*=[[:space:]]*[^[:space:]]+' "$CONFIG_XCCONFIG_PATH"; then
+            echo "::notice::GID_CLIENT_ID is not set in GitHub secrets or $CONFIG_XCCONFIG_PATH (optional unless your app uses Google Sign-In)."
+          fi
+
+      - name: Resolve version and build number
+        id: version
+        env:
+          INPUT_MARKETING_VERSION: ${{ inputs.marketing_version }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          BUILD_NUMBER_OFFSET: ${{ vars.BUILD_NUMBER_OFFSET }}
+        run: |
+          set -euo pipefail
+
+          MARKETING_VERSION="${INPUT_MARKETING_VERSION:-}"
+          if [ -z "$MARKETING_VERSION" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            if [[ "${GITHUB_REF_NAME}" =~ ^(ios-)?v([0-9]+\.[0-9]+(\.[0-9]+)?)(-.*)?$ ]]; then
+              MARKETING_VERSION="${BASH_REMATCH[2]}"
+            fi
+          fi
+
+          if [ -n "${INPUT_BUILD_NUMBER:-}" ]; then
+            BUILD_NUMBER="${INPUT_BUILD_NUMBER}"
+          else
+            OFFSET="${BUILD_NUMBER_OFFSET:-0}"
+            if ! [[ "$OFFSET" =~ ^[0-9]+$ ]]; then
+              echo "::error::BUILD_NUMBER_OFFSET variable must be a non-negative integer, got '$OFFSET'."
+              exit 1
+            fi
+            BUILD_NUMBER="$(( GITHUB_RUN_NUMBER + OFFSET ))"
+          fi
+
+          echo "marketing_version=${MARKETING_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved marketing_version='${MARKETING_VERSION:-<project default>}', build_number='${BUILD_NUMBER}'"
+
+      - name: Select Xcode toolchain
+        env:
+          XCODE_VERSION: ${{ vars.XCODE_VERSION }}
+        run: |
+          set -euo pipefail
+          if [ -n "${XCODE_VERSION:-}" ]; then
+            XCODE_APP="/Applications/Xcode_${XCODE_VERSION}.app"
+            if [ ! -d "$XCODE_APP" ]; then
+              DEFAULT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Xcode.app/Contents/Info.plist 2>/dev/null || true)"
+              if [ "$DEFAULT_VER" = "$XCODE_VERSION" ]; then
+                XCODE_APP="/Applications/Xcode.app"
+              else
+                echo "::error::Requested Xcode version '${XCODE_VERSION}' not found at ${XCODE_APP}. Installed versions:"
+                ls -d /Applications/Xcode*.app
+                exit 1
+              fi
+            fi
+            sudo xcode-select -s "${XCODE_APP}/Contents/Developer"
+          else
+            LATEST_XCODE="$(python3 - <<'PY'
+          import glob, os, plistlib, re
+
+          candidates = []
+          for app in glob.glob("/Applications/Xcode*.app"):
+              base = os.path.basename(app).lower()
+              if any(tag in base for tag in ("beta", "seed", "preview")):
+                  continue
+              plist_path = os.path.join(app, "Contents", "Info.plist")
+              if not os.path.exists(plist_path):
+                  continue
+              try:
+                  with open(plist_path, "rb") as f:
+                      info = plistlib.load(f)
+                  ver_str = str(info.get("CFBundleShortVersionString", ""))
+                  parts = tuple(int(x) for x in re.findall(r"\d+", ver_str))
+                  if parts and parts[0] >= 27:
+                      candidates.append((parts, not os.path.islink(app), app))
+              except Exception:
+                  continue
+
+          if candidates:
+              candidates.sort(reverse=True)
+              print(candidates[0][2])
+          PY
+          )"
+            if [ -n "${LATEST_XCODE:-}" ]; then
+              CURRENT_APP="$(dirname "$(dirname "$(xcode-select -p)")")"
+              if [ "$LATEST_XCODE" != "$CURRENT_APP" ]; then
+                echo "Selecting ${LATEST_XCODE}..."
+                sudo xcode-select -s "${LATEST_XCODE}/Contents/Developer"
+              fi
+            fi
+          fi
+          xcodebuild -version
+          xcrun swift --version
+          IOS_SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "Active iOS SDK: ${IOS_SDK_VERSION}"
+          if [ "${IOS_SDK_VERSION%%.*}" -lt 27 ]; then
+            echo "::error::Active iOS SDK (${IOS_SDK_VERSION}) must be 27.0 or later (ITMS-90725)."
+            exit 1
+          fi
+
+      - name: Cache Swift Package Manager dependencies
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/SourcePackages
+          key: ${{ runner.os }}-spm-${{ hashFiles('ios/**/*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
+      - name: Resolve Swift Package dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project "$XCODEPROJ_PATH" \
+            -scheme "$SCHEME" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"
+
+      - name: Run iOS unit tests
+        if: ${{ inputs.run_tests != false }}
+        run: |
+          set -euo pipefail
+          SIMULATOR_UDID="$(python3 - <<'PY'
+          import json, re, subprocess, sys
+
+          sdk_raw = subprocess.check_output(
+              ["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"],
+              text=True,
+          ).strip()
+          sdk_ver = tuple(int(x) for x in re.findall(r"\d+", sdk_raw))
+
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          runtimes = []
+          for key in data.get("devices", {}):
+              if "iOS" not in key:
+                  continue
+              ver = tuple(int(x) for x in re.findall(r"\d+", key))
+              if sdk_ver and ver and ver > sdk_ver:
+                  continue
+              runtimes.append((ver, key))
+
+          runtimes.sort(reverse=True)
+          for _, runtime in runtimes:
+              iphones = [d for d in data["devices"][runtime] if d.get("isAvailable") and "iPhone" in d.get("name", "")]
+              if iphones:
+                  preferred = next((d for d in iphones if "Pro" in d["name"] and "Max" not in d["name"]), iphones[0])
+                  print(preferred["udid"])
+                  sys.exit(0)
+          sys.exit("No available iPhone simulator found")
+          PY
+          )"
+          echo "Running unit tests for scheme ${SCHEME} on Simulator UDID: ${SIMULATOR_UDID}"
+          xcodebuild test \
+            -project "$XCODEPROJ_PATH" \
+            -scheme "$SCHEME" \
+            -destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Import Apple Distribution certificate into temporary keychain
+        env:
+          CERT_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 || secrets.APPLE_DISTRIBUTION_CERTIFICATE_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.P12_PASSWORD || secrets.APPLE_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          PROVIDED_KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASSWORD="${PROVIDED_KEYCHAIN_PASSWORD:-$(openssl rand -base64 32)}"
+          CERT_PATH="$RUNNER_TEMP/distribution.p12"
+
+          printf '%s' "$CERT_BASE64" | tr -d '[:space:]' | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" \
+            -P "$CERT_PASSWORD" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_PATH"
+
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          if ! security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -q "Apple Distribution"; then
+            echo "::error::No valid 'Apple Distribution' signing identity found in the imported .p12 certificate."
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+            exit 1
+          fi
+
+      - name: Install provisioning profiles and configure Release signing
+        id: signing
+        env:
+          APP_PROFILE_BASE64: ${{ secrets.BUILD_PROVISION_PROFILE_BASE64 || secrets.APPLE_PROVISIONING_PROFILE_APP_BASE64 }}
+          EXT_PROFILE_BASE64: ${{ secrets.BUILD_SHARE_EXTENSION_PROVISION_PROFILE_BASE64 || secrets.APPLE_PROVISIONING_PROFILE_SHARE_EXT_BASE64 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID }}
+          GID_CLIENT_ID: ${{ secrets.GID_CLIENT_ID }}
+          APP_API_BASE_URL: ${{ vars.APP_API_BASE_URL }}
+        run: |
+          set -euo pipefail
+          APP_PROFILE_PATH="$RUNNER_TEMP/app.mobileprovision"
+          APP_PROFILE_PLIST="$RUNNER_TEMP/app_profile.plist"
+          EXT_PROFILE_PATH="$RUNNER_TEMP/share_ext.mobileprovision"
+          EXT_PROFILE_PLIST=""
+
+          printf '%s' "$APP_PROFILE_BASE64" | tr -d '[:space:]' | base64 --decode > "$APP_PROFILE_PATH"
+          security cms -D -i "$APP_PROFILE_PATH" > "$APP_PROFILE_PLIST"
+
+          if [ -n "${EXT_PROFILE_BASE64:-}" ]; then
+            EXT_PROFILE_PLIST="$RUNNER_TEMP/share_ext_profile.plist"
+            printf '%s' "$EXT_PROFILE_BASE64" | tr -d '[:space:]' | base64 --decode > "$EXT_PROFILE_PATH"
+            security cms -D -i "$EXT_PROFILE_PATH" > "$EXT_PROFILE_PLIST"
+          fi
+
+          python3 ios/scripts/configure_ci_signing.py \
+            --pbxproj "${XCODEPROJ_PATH}/project.pbxproj" \
+            --app-info-plist "$APP_INFO_PLIST" \
+            --ci-xcconfig "$CI_XCCONFIG_PATH" \
+            --export-options-plist "$RUNNER_TEMP/ExportOptions.plist" \
+            --app-profile-plist "$APP_PROFILE_PLIST" \
+            --ext-profile-plist "$EXT_PROFILE_PLIST" \
+            --app-bundle-id "$APP_BUNDLE_ID" \
+            --ext-bundle-id "${EXT_BUNDLE_ID:-}" \
+            --required-app-group "${REQUIRED_APP_GROUP:-}" \
+            --build-number "${{ steps.version.outputs.build_number }}" \
+            --marketing-version "${{ steps.version.outputs.marketing_version }}" \
+            --expected-team-id "${APPLE_TEAM_ID:-$DEFAULT_TEAM_ID}" \
+            --gid-client-id "${GID_CLIENT_ID:-}" \
+            --api-base-url "${APP_API_BASE_URL:-}" \
+            --api-base-url-key "$API_BASE_URL_KEY" \
+            --dev-bootstrap-token-key "$DEV_BOOTSTRAP_TOKEN_KEY" \
+            --github-output "$GITHUB_OUTPUT"
+
+          APP_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$APP_PROFILE_PLIST")"
+
+          for dir in \
+            "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" \
+            "$HOME/Library/MobileDevice/Provisioning Profiles"; do
+            mkdir -p "$dir"
+            cp "$APP_PROFILE_PATH" "$dir/${APP_UUID}.mobileprovision"
+            if [ -n "$EXT_PROFILE_PLIST" ] && [ -f "$EXT_PROFILE_PLIST" ]; then
+              EXT_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$EXT_PROFILE_PLIST")"
+              cp "$EXT_PROFILE_PATH" "$dir/${EXT_UUID}.mobileprovision"
+            fi
+          done
+
+      - name: Archive Release build
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project "$XCODEPROJ_PATH" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$RUNNER_TEMP/${APP_NAME}.xcarchive" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
+            -skipPackagePluginValidation \
+            -skipMacroValidation
+
+      - name: Export App Store IPA
+        run: |
+          set -euo pipefail
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/${APP_NAME}.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
+          mkdir -p ios/build
+          cp "$RUNNER_TEMP/export/${APP_NAME}.ipa" "ios/build/${APP_NAME}.ipa"
+
+      - name: Verify exported IPA metadata and entitlements
+        id: ipa_verify
+        run: |
+          set -euo pipefail
+          IPA_PATH="ios/build/${APP_NAME}.ipa"
+          if [ ! -f "$IPA_PATH" ]; then
+            echo "::error::Expected IPA not found at $IPA_PATH"
+            ls -la "$RUNNER_TEMP/export"
+            exit 1
+          fi
+
+          VERIFY_DIR="$RUNNER_TEMP/ipa-verify"
+          rm -rf "$VERIFY_DIR"
+          unzip -q "$IPA_PATH" -d "$VERIFY_DIR"
+
+          APP_BUNDLE="$VERIFY_DIR/Payload/${APP_NAME}.app"
+          EXT_BUNDLE="$APP_BUNDLE/PlugIns/${EXT_TARGET_NAME}.appex"
+
+          APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Info.plist")"
+          APP_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Info.plist")"
+          APP_SDK="$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$APP_BUNDLE/Info.plist")"
+          APP_PLATFORM_VER="$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformVersion' "$APP_BUNDLE/Info.plist")"
+          APP_XCODE_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :DTXcodeBuild' "$APP_BUNDLE/Info.plist")"
+
+          echo "${APP_NAME}.app -> version=${APP_VER} build=${APP_BUILD} sdk=${APP_SDK} platform=${APP_PLATFORM_VER} xcode=${APP_XCODE_BUILD}"
+
+          if [ "${APP_PLATFORM_VER%%.*}" -lt 27 ]; then
+            echo "::error::Exported IPA must be built with iOS 27 SDK or later to satisfy ITMS-90725 (got app=${APP_PLATFORM_VER})."
+            exit 1
+          fi
+
+          if [ ! -f "$APP_BUNDLE/PrivacyInfo.xcprivacy" ]; then
+            echo "::error::Missing bundled PrivacyInfo.xcprivacy at $APP_BUNDLE/PrivacyInfo.xcprivacy"
+            exit 1
+          fi
+
+          if [ -n "${REQUIRED_APP_GROUP:-}" ]; then
+            codesign -d --entitlements - --xml "$APP_BUNDLE" 2>/dev/null | grep -q "$REQUIRED_APP_GROUP"
+            echo "Verified embedded App Group entitlement (${REQUIRED_APP_GROUP}) on ${APP_NAME}.app."
+          fi
+
+          if [ -d "$EXT_BUNDLE" ]; then
+            EXT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$EXT_BUNDLE/Info.plist")"
+            EXT_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$EXT_BUNDLE/Info.plist")"
+            EXT_PLATFORM_VER="$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformVersion' "$EXT_BUNDLE/Info.plist")"
+            echo "${EXT_TARGET_NAME}.appex -> version=${EXT_VER} build=${EXT_BUILD} platform=${EXT_PLATFORM_VER}"
+
+            if [ "${EXT_PLATFORM_VER%%.*}" -lt 27 ]; then
+              echo "::error::Extension must be built with iOS 27 SDK or later (got ext=${EXT_PLATFORM_VER})."
+              exit 1
+            fi
+            if [ "$APP_VER" != "$EXT_VER" ] || [ "$APP_BUILD" != "$EXT_BUILD" ]; then
+              echo "::error::Version/build mismatch between ${APP_NAME}.app and ${EXT_TARGET_NAME}.appex"
+              exit 1
+            fi
+            if [ ! -f "$EXT_BUNDLE/PrivacyInfo.xcprivacy" ]; then
+              echo "::error::Missing bundled PrivacyInfo.xcprivacy at $EXT_BUNDLE/PrivacyInfo.xcprivacy"
+              exit 1
+            fi
+            if [ -n "${REQUIRED_APP_GROUP:-}" ]; then
+              codesign -d --entitlements - --xml "$EXT_BUNDLE" 2>/dev/null | grep -q "$REQUIRED_APP_GROUP"
+              echo "Verified embedded App Group entitlement (${REQUIRED_APP_GROUP}) on ${EXT_TARGET_NAME}.appex."
+            fi
+          fi
+
+          echo "sdk_name=${APP_SDK}" >> "$GITHUB_OUTPUT"
+          echo "xcode_build=${APP_XCODE_BUILD}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload IPA to TestFlight
+        if: ${{ inputs.skip_upload != true }}
+        env:
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID || secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY_CONTENT || secrets.APP_STORE_CONNECT_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          KEY_DIR="$RUNNER_TEMP/private_keys"
+          KEY_FILE="$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          mkdir -p "$KEY_DIR"
+
+          if [[ "$ASC_PRIVATE_KEY" == *"BEGIN PRIVATE KEY"* ]]; then
+            printf '%s\n' "$ASC_PRIVATE_KEY" > "$KEY_FILE"
+          else
+            printf '%s' "$ASC_PRIVATE_KEY" | tr -d '[:space:]' | base64 --decode > "$KEY_FILE"
+          fi
+          chmod 600 "$KEY_FILE"
+
+          if ! grep -q "BEGIN PRIVATE KEY" "$KEY_FILE"; then
+            echo "::error::APP_STORE_CONNECT_API_KEY_CONTENT does not contain a valid PEM private key (base64-encoded .p8 or raw .p8)."
+            exit 1
+          fi
+
+          OUTPUT_JSON="$RUNNER_TEMP/altool-upload.json"
+          API_PRIVATE_KEYS_DIR="$KEY_DIR" \
+            xcrun altool --upload-app \
+              --type ios \
+              --file "ios/build/${APP_NAME}.ipa" \
+              --apiKey "$ASC_KEY_ID" \
+              --apiIssuer "$ASC_ISSUER_ID" \
+              --output-format json | tee "$OUTPUT_JSON"
+
+          python3 - "$OUTPUT_JSON" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1], "r", encoding="utf-8").read().strip()
+          if not raw:
+              print("Empty output from xcrun altool", file=sys.stderr)
+              sys.exit(1)
+          try:
+              data = json.loads(raw)
+          except json.JSONDecodeError as exc:
+              print(f"Non-JSON altool output ({exc}):\n{raw}", file=sys.stderr)
+              sys.exit(1)
+          errors = data.get("product-errors") or []
+          if errors:
+              print("App Store Connect reported upload errors:", json.dumps(errors, indent=2), file=sys.stderr)
+              sys.exit(1)
+          print("TestFlight upload succeeded.")
+          PY
+
+      - name: Upload IPA artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APP_NAME }}-ipa
+          path: ios/build/*.ipa
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Clean up temporary signing credentials
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
+          security default-keychain -d user -s login.keychain-db 2>/dev/null || true
+          rm -rf \
+            "$RUNNER_TEMP/distribution.p12" \
+            "$RUNNER_TEMP/app.mobileprovision" \
+            "$RUNNER_TEMP/share_ext.mobileprovision" \
+            "$RUNNER_TEMP/app_profile.plist" \
+            "$RUNNER_TEMP/share_ext_profile.plist" \
+            "$RUNNER_TEMP/private_keys" \
+            "$RUNNER_TEMP/ipa-verify" \
+            "$CI_XCCONFIG_PATH"
+
+      - name: Write deployment summary
+        if: success()
+        env:
+          CHANGELOG: ${{ inputs.changelog || github.event.head_commit.message || 'CI build' }}
+        run: |
+          {
+            echo "### ${APP_NAME} iOS TestFlight Build"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Version (\`CFBundleShortVersionString\`) | \`${{ steps.signing.outputs.marketing_version }}\` |"
+            echo "| Build (\`CFBundleVersion\`) | \`${{ steps.signing.outputs.build_number }}\` |"
+            echo "| iOS SDK (\`DTSDKName\`) | \`${{ steps.ipa_verify.outputs.sdk_name }}\` (\`${{ steps.ipa_verify.outputs.xcode_build }}\`) |"
+            echo "| Team ID | \`${{ steps.signing.outputs.team_id }}\` |"
+            echo "| App Profile | \`${{ steps.signing.outputs.app_profile_name }}\` |"
+            echo "| Extension Profile | \`${{ steps.signing.outputs.ext_profile_name }}\` |"
+            echo "| Notes | ${CHANGELOG} |"
+            if [ "${{ inputs.skip_upload == true }}" = "true" ]; then
+              echo "| Upload Status | Skipped (\`skip_upload=true\` dry run) |"
+            else
+              echo "| Upload Status | Uploaded to App Store Connect / TestFlight |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

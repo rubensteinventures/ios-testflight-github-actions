@@ -1,0 +1,10 @@
+// Base configuration shared across Debug and Release builds.
+// Note: '//' starts a comment in .xcconfig files, so escape '://' as ':/$()/'.
+APP_API_BASE_URL = https:/$()/api.example.com
+APP_DEV_BOOTSTRAP_TOKEN =
+
+// Optional Google Cloud OAuth Client ID for iOS (e.g. <YOUR_GOOGLE_CLIENT_ID>.apps.googleusercontent.com)
+GID_CLIENT_ID =
+
+#include? "DevSecrets.xcconfig"
+#include? "CIBuild.xcconfig"

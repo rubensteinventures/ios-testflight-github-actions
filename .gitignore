@@ -1,0 +1,27 @@
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+
+# Python / Test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Xcode / Swift
+ios/Build/
+ios/build/
+ios/DerivedData/
+*.xcuserdata/
+*.xcworkspace/xcuserdata/
+**/xcuserdata/
+ios/Shared/Config/DevSecrets.swift
+ios/Shared/Config/DevSecrets.xcconfig
+ios/Shared/Config/CIBuild.xcconfig
+
+# Signing & Build Artifacts (NEVER commit)
+*.ipa
+*.xcarchive/
+*.p8
+*.p12
+*.mobileprovision
